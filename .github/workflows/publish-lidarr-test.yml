@@ -15,20 +15,20 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
-      IMAGE: ghcr.io/smallcatexpert/explo-lidarr-test:f3f801d
+      IMAGE: ghcr.io/smallcatexpert/explo-lidarr-test:2259f2f
     steps:
       - name: Check out tested code
         uses: actions/checkout@v4
         with:
-          ref: f3f801dd8b36c44c5a74037b1d0c4be99758a212
+          ref: 2259f2f3940992b8bbb20e043631ad185fed91f9
           persist-credentials: false
       - name: Build and check the Unraid image
         run: |
-          docker build --platform linux/amd64 --build-arg VERSION=f3f801d \
+          docker build --platform linux/amd64 --build-arg VERSION=2259f2f \
             --label org.opencontainers.image.source=https://github.com/smallcatexpert/Explo \
-            --label org.opencontainers.image.revision=f3f801dd8b36c44c5a74037b1d0c4be99758a212 \
+            --label org.opencontainers.image.revision=2259f2f3940992b8bbb20e043631ad185fed91f9 \
             --tag "$IMAGE" .
-          test "$(docker run --rm --network none --entrypoint /opt/explo/explo "$IMAGE" --version)" = f3f801d
+          test "$(docker run --rm --network none --entrypoint /opt/explo/explo "$IMAGE" --version)" = 2259f2f
       - name: Publish the test tag
         env:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
