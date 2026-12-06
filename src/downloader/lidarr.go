@@ -5,8 +5,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
-	"net/url"
 	"maps"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -18,6 +18,8 @@ import (
 	cfg "explo/src/config"
 	"explo/src/models"
 	"explo/src/util"
+
+	"golang.org/x/sync/singleflight"
 )
 
 type Lidarr struct {
@@ -25,10 +27,14 @@ type Lidarr struct {
 	DownloadDir string
 	HttpClient  *util.HttpClient
 	Cfg         cfg.Lidarr
-	AlbumCache	map[string]*AlbumMetadata
-	CacheMu   	sync.RWMutex
-	RootFolder 	RootFolder
+	AlbumCache  map[string]*AlbumMetadata
+	CacheMu     sync.RWMutex
+	RootFolder  RootFolder
+	moveMu      sync.Mutex
 }
+
+// Share in-flight requests between playlists using the same Lidarr server.
+var lidarrRequests singleflight.Group
 
 type AlbumMetadata struct {
 	AlbumID 		 string
@@ -103,27 +109,27 @@ type LidarrQueue struct {
 	Records      []LidarrQueueItem `json:"records"`
 }
 
-type LidarrQueueArtist struct {
-	ForeignArtistID string           `json:"foreignArtistId"`
-	Album           LidarrQueueAlbum `json:"album"`
-}
-
-type LidarrQueueAlbum struct {
-	ForeignAlbumID string `json:"foreignAlbumId"`
-}
-
 type LidarrQueueItem struct {
-	ArtistID                int                 `json:"artistId"`
-	AlbumID                 int                 `json:"albumId"`
-	Size                    int64               `json:"size"`
-	Title                   string              `json:"title"`
-	SizeLeft                int64               `json:"sizeleft"`
-	TimeLeft                string              `json:"timeleft"` // duration string like "00:00:00"
-	EstimatedCompletionTime time.Time           `json:"estimatedCompletionTime"`
-	Added                   time.Time           `json:"added"`
-	Status                  string              `json:"status"`
-	ID                      int                 `json:"id"`
-	Artist                  []LidarrQueueArtist `json:"artist"`
+	ArtistID                int         `json:"artistId"`
+	AlbumID                 int         `json:"albumId"`
+	Size                    int64       `json:"size"`
+	Title                   string      `json:"title"`
+	SizeLeft                int64       `json:"sizeleft"`
+	TimeLeft                string      `json:"timeleft"` // duration string like "00:00:00"
+	EstimatedCompletionTime time.Time   `json:"estimatedCompletionTime"`
+	Added                   time.Time   `json:"added"`
+	Status                  string      `json:"status"`
+	TrackedDownloadState    string      `json:"trackedDownloadState"`
+	ID                      int         `json:"id"`
+	Album                   LidarrAlbum `json:"album"`
+}
+
+func (item LidarrQueueItem) failed() bool {
+	switch strings.ToLower(item.TrackedDownloadState) {
+	case "downloadfailed", "downloadfailedpending", "importfailed":
+		return true
+	}
+	return strings.EqualFold(item.Status, "failed") || strings.EqualFold(item.Status, "errored")
 }
 
 type LidarrHistory struct {
@@ -167,37 +173,15 @@ type AddOptions struct {
 	SearchForNewAlbum bool `json:"searchForNewAlbum"`
 }
 
-type LidarrCommands []struct {
-	Name                string       `json:"name"`
-	CommandName         string       `json:"commandName"`
-	Message             string       `json:"message,omitempty"`
-	Body                CommandsBody `json:"body,omitempty"`
-	Priority            string       `json:"priority"`
-	Status              string       `json:"status"`
-	Result              string       `json:"result"`
-	Queued              time.Time    `json:"queued"`
-	Started             time.Time    `json:"started,omitempty"`
-	Trigger             string       `json:"trigger"`
-	StateChangeTime     time.Time    `json:"stateChangeTime,omitempty"`
-	SendUpdatesToClient bool         `json:"sendUpdatesToClient"`
-	UpdateScheduledTask bool         `json:"updateScheduledTask"`
-	ID                  int          `json:"id"`
-	Ended               time.Time    `json:"ended,omitempty"`
-	Duration            string       `json:"duration,omitempty"`
-	LastExecutionTime   time.Time    `json:"lastExecutionTime,omitempty"`
+type lidarrCommand struct {
+	Name   string       `json:"name"`
+	Body   CommandsBody `json:"body"`
+	Status string       `json:"status"`
+	ID     int          `json:"id"`
 }
 
 type CommandsBody struct {
-	AlbumIds            []int  `json:"albumIds"`
-	SendUpdatesToClient bool   `json:"sendUpdatesToClient"`
-	UpdateScheduledTask bool   `json:"updateScheduledTask"`
-	RequiresDiskAccess  bool   `json:"requiresDiskAccess"`
-	IsExclusive         bool   `json:"isExclusive"`
-	IsTypeExclusive     bool   `json:"isTypeExclusive"`
-	IsLongRunning       bool   `json:"isLongRunning"`
-	Name                string `json:"name"`
-	Trigger             string `json:"trigger"`
-	SuppressMessages    bool   `json:"suppressMessages"`
+	AlbumIds []int `json:"albumIds"`
 }
 
 func NewLidarr(cfg cfg.Lidarr, downloadDir string) *Lidarr { // init downloader cfg for lidarr
@@ -229,105 +213,151 @@ func (c *Lidarr) GetConf() (MonitorConfig, error) {
 }
 
 func (c *Lidarr) QueryTrack(track *models.Track) error {
-	trackDetails := fmt.Sprintf("%s - %s", track.Title, track.Artist)
-	slog.Info("initiating search", "track", trackDetails)
+	slog.Info("initiating search", "track", fmt.Sprintf("%s - %s", track.Title, track.Artist))
 
-	if c.populateFromCache(track) {
-    	return c.findTrackID(track)
+	if !c.populateFromCache(track) {
+		if track.MusicBrainzReleaseGroupID == "" && track.AlbumID == "" {
+			if err := c.getReleaseGroupId(track); err != nil {
+				return fmt.Errorf("failed to get release group id for %s - %s: %w", track.Title, track.Artist, err)
+			}
+		}
+		if track.AlbumID == "" {
+			album, err := c.libraryAlbum(track.MusicBrainzReleaseGroupID)
+			if err != nil || album.ID == 0 {
+				return err
+			}
+			setLidarrAlbum(track, album)
+		}
+		c.cacheAlbum(track)
+	}
+	return c.findTrackID(track)
 }
 
-	if err := c.getReleaseGroupId(track); err != nil {
-		return fmt.Errorf("failed to get release group id for %s - %s: %w", track.Title, track.Artist, err)
-	}
-
-	queryURL := fmt.Sprintf("%s/api/v1/album?foreignAlbumId=%s", c.Cfg.URL, track.MusicBrainzReleaseGroupID)
+func (c *Lidarr) libraryAlbum(releaseGroupID string) (LidarrAlbum, error) {
+	queryURL := c.Cfg.URL + "/api/v1/album?foreignAlbumId=" + url.QueryEscape(strings.ToLower(releaseGroupID))
 	body, err := c.HttpClient.MakeRequest("GET", queryURL, nil, c.Headers)
 	if err != nil {
-		return fmt.Errorf("failed to check library for album: %w", err)
+		return LidarrAlbum{}, fmt.Errorf("failed to check library for album: %w", err)
 	}
-
-	var libraryAlbums []LidarrAlbum
-	if err = util.ParseResp(body, &libraryAlbums); err != nil {
-		return fmt.Errorf("failed to unmarshal library albums: %w", err)
+	var albums []LidarrAlbum
+	if err := util.ParseResp(body, &albums); err != nil {
+		return LidarrAlbum{}, err
 	}
-
-	if len(libraryAlbums) == 0 {
-		slog.Info("album not found in Lidarr library")
-		return nil
+	if len(albums) == 0 {
+		return LidarrAlbum{}, nil
 	}
+	return albums[0], nil
+}
 
-	libraryAlbum := libraryAlbums[0]
-
-	track.AlbumID = strconv.Itoa(libraryAlbum.ID)
-	track.MainArtistID = strconv.Itoa(libraryAlbum.ArtistID)
-	track.OriginalYear = libraryAlbum.ReleaseDate.Year()
-
-	c.cacheAlbum(track)
-
-	slog.Info("album found in Lidarr library", "album", libraryAlbum.Title, "id", libraryAlbum.ID)
-	if err := c.findTrackID(track); err != nil {
-		return fmt.Errorf("failed to get track ID: %w", err)
+func setLidarrAlbum(track *models.Track, album LidarrAlbum) {
+	track.AlbumID = strconv.Itoa(album.ID)
+	track.MainArtistID = strconv.Itoa(album.ArtistID)
+	track.OriginalYear = album.ReleaseDate.Year()
+	if album.ForeignAlbumID != "" {
+		track.MusicBrainzReleaseGroupID = album.ForeignAlbumID
 	}
-	return nil
+	if album.Artist.ForeignArtistID != "" {
+		track.MusicBrainzArtistID = album.Artist.ForeignArtistID
+	}
 }
 
 func (c *Lidarr) GetTrack(track *models.Track) error {
+	return c.getTrack(track, nil)
+}
 
+func (c *Lidarr) playlistTrackGetter() func(*models.Track) error {
+	// Share successful requests for this playlist. Later runs can retry.
+	var searched sync.Map
+	return func(track *models.Track) error {
+		return c.getTrack(track, &searched)
+	}
+}
+
+func (c *Lidarr) getTrack(track *models.Track, searched *sync.Map) error {
 	if track.Present {
 		return nil
 	}
-	
-	slog.Info("downloading track",
-		"title", track.Title,
-		"artist", track.Artist,
-		"album", track.Album,
-		"albumID", track.AlbumID,
-	)
+	c.populateFromCache(track)
 
-	if c.populateFromCache(track) {
-    	if err := c.findTrackID(track); err == nil && track.Present {
-        	return nil // track exists
-    	}
-	}
-
-	if track.AlbumID != "" {
-		albumID, err := strconv.Atoi(track.AlbumID)
+	if track.AlbumID == "" {
+		if track.MusicBrainzReleaseGroupID == "" {
+			if err := c.getReleaseGroupId(track); err != nil {
+				return err
+			}
+		}
+		releaseGroupID := strings.ToLower(track.MusicBrainzReleaseGroupID)
+		album, err, _ := lidarrRequests.Do(c.Cfg.URL+"/album/"+releaseGroupID, func() (any, error) {
+			// Another track or playlist may have added the album since QueryTrack.
+			album, err := c.libraryAlbum(releaseGroupID)
+			if err != nil || album.ID != 0 {
+				return album, err
+			}
+			if track.MusicBrainzArtistID == "" {
+				if err := c.getReleaseGroupId(track); err != nil {
+					return LidarrAlbum{}, err
+				}
+			}
+			album, err = c.addNewAlbum(track)
+			if err != nil {
+				// Lidarr may reject an add when another process has already added it.
+				if existing, lookupErr := c.libraryAlbum(releaseGroupID); lookupErr == nil && existing.ID != 0 {
+					return existing, nil
+				}
+			}
+			return album, err
+		})
 		if err != nil {
-			return fmt.Errorf("invalid lidarr album ID: %w", err)
+			return fmt.Errorf("failed to add album: %w", err)
 		}
-		slog.Info("album in library but track missing, triggering search", "album", track.Album, "id", albumID)
-		
-		if err = c.triggerAlbumSearch(albumID); err != nil {
-			return fmt.Errorf("failed to trigger album search: %w", err)
-		}
+		setLidarrAlbum(track, album.(LidarrAlbum))
+	}
+	albumID, err := strconv.Atoi(track.AlbumID)
+	if err != nil || albumID <= 0 {
+		return fmt.Errorf("invalid lidarr album ID %q", track.AlbumID)
+	}
+	track.AlbumID = strconv.Itoa(albumID)
+	album := c.cacheAlbum(track)
 
-		c.cacheAlbum(track)
-
-		if err := c.searchStatus(albumID, 1); err != nil {
-			return fmt.Errorf("album search failed: %w", err)
-		}
-
-		track.File = track.CleanTitle
+	// Lidarr refreshes an album's track metadata asynchronously after adding it.
+	if len(album.Tracks()) == 0 {
+		return fmt.Errorf("no tracks loaded for Lidarr album %d", albumID)
+	}
+	matchErr := c.findTrackID(track)
+	if track.Present {
 		return nil
 	}
 
-	if err := c.addNewAlbum(track); err != nil {
-		return fmt.Errorf("failed to add album: %w", err)
+	search := func() error {
+		_, err, _ := lidarrRequests.Do(c.Cfg.URL+"/search/"+track.AlbumID, func() (any, error) {
+			return nil, c.requestAlbumSearch(albumID, track.MusicBrainzReleaseGroupID)
+		})
+		return err
+	}
+	if searched == nil {
+		err = search()
+	} else {
+		request := &albumSearch{run: sync.OnceValue(search)}
+		actual, _ := searched.LoadOrStore(albumID, request)
+		err = actual.(*albumSearch).run()
+		if err != nil {
+			searched.CompareAndDelete(albumID, actual)
+		}
+	}
+	if err != nil {
+		return fmt.Errorf("album search failed: %w", err)
 	}
 
-	if c.populateFromCache(track) {
-    	return c.findTrackID(track)
-	}
 	track.File = track.CleanTitle
-
-	slog.Info("download started", "AlbumID", track.AlbumID)
-	return nil
+	return matchErr
 }
 
-func (c *Lidarr) addNewAlbum(track *models.Track) error {
+type albumSearch struct {
+	run func() error
+}
 
+func (c *Lidarr) addNewAlbum(track *models.Track) (LidarrAlbum, error) {
 	payload := map[string]any{
-		"foreignAlbumId": track.MusicBrainzReleaseGroupID,
+		"foreignAlbumId": strings.ToLower(track.MusicBrainzReleaseGroupID),
 		"monitored":      true,
 		"anyReleaseOk":   true,
 		"artist": map[string]any{
@@ -336,56 +366,77 @@ func (c *Lidarr) addNewAlbum(track *models.Track) error {
 			"foreignArtistId":   track.MusicBrainzArtistID,
 			"rootFolderPath":    c.RootFolder.Path,
 		},
-		"addOptions": AddOptions{
-			SearchForNewAlbum: true,
-		},
+		"addOptions": AddOptions{SearchForNewAlbum: false},
 	}
-
 	payloadBody, err := json.Marshal(payload)
 	if err != nil {
-		return fmt.Errorf("marshal error: %w", err)
+		return LidarrAlbum{}, err
 	}
-	queryURL := fmt.Sprintf("%s/api/v1/album", c.Cfg.URL)
-
-	body, err := c.HttpClient.MakeRequest("POST", queryURL, bytes.NewReader(payloadBody), c.Headers)
+	body, err := c.HttpClient.MakeRequest("POST", c.Cfg.URL+"/api/v1/album", bytes.NewReader(payloadBody), c.Headers)
 	if err != nil {
-		if strings.Contains(err.Error(), "got 409") || strings.Contains(string(body), "has already been added") {
-			if _, ok := c.AlbumCache[c.cacheKey(track)]; ok {
-				slog.Debug("album already in Lidarr", "album", track.MusicBrainzReleaseGroupID)
-				return nil
-			}
-			return fmt.Errorf("album present in lidarr but explo couldn't find it")
-		}
-		return err
+		return LidarrAlbum{}, err
 	}
 	var album LidarrAlbum
-	if err = util.ParseResp(body, &album); err != nil {
-		return fmt.Errorf("failed to unmarshal lidarr album: %w", err)
-	}
-	track.AlbumID = strconv.Itoa(album.ID)
-	track.MainArtistID = strconv.Itoa(album.ArtistID)
-	track.OriginalYear = album.ReleaseDate.Year()
-	c.cacheAlbum(track)
-	if err := c.searchStatus(album.ID, 1); err != nil {
-			return fmt.Errorf("album search failed: %w", err)
-	}
-	return nil
+	err = util.ParseResp(body, &album)
+	return album, err
 }
 
-func (c *Lidarr) triggerAlbumSearch(albumID int) error {
+func (c *Lidarr) requestAlbumSearch(albumID int, releaseGroupID string) error {
+	body, err := c.HttpClient.MakeRequest("GET", c.Cfg.URL+"/api/v1/command", nil, c.Headers)
+	if err != nil {
+		return err
+	}
+	var commands []lidarrCommand
+	if err := util.ParseResp(body, &commands); err != nil {
+		return err
+	}
+
+	queues, err := c.getQueue()
+	if err != nil {
+		return err
+	}
+	for _, queue := range queues {
+		for _, record := range queue.Records {
+			if record.failed() {
+				continue
+			}
+			if record.AlbumID == albumID || (releaseGroupID != "" && strings.EqualFold(record.Album.ForeignAlbumID, releaseGroupID)) {
+				return nil
+			}
+		}
+	}
+	for _, command := range commands {
+		if command.Name == "AlbumSearch" && slices.Contains(command.Body.AlbumIds, albumID) {
+			switch command.Status {
+			case "queued", "started", "running":
+				return c.searchStatus(command.ID)
+			}
+		}
+	}
+
+	commandID, err := c.triggerAlbumSearch(albumID)
+	if err != nil {
+		return err
+	}
+	return c.searchStatus(commandID)
+}
+
+func (c *Lidarr) triggerAlbumSearch(albumID int) (int, error) {
 	payload := map[string]any{
 		"name":     "AlbumSearch",
 		"albumIds": []int{albumID},
-		}
+	}
 	payloadBody, err := json.Marshal(payload)
 	if err != nil {
-		return fmt.Errorf("marshal error: %w", err)
+		return 0, err
 	}
-	_, err = c.HttpClient.MakeRequest("POST", fmt.Sprintf("%s/api/v1/command", c.Cfg.URL), bytes.NewReader(payloadBody), c.Headers)
+	body, err := c.HttpClient.MakeRequest("POST", c.Cfg.URL+"/api/v1/command", bytes.NewReader(payloadBody), c.Headers)
 	if err != nil {
-		return err
+		return 0, err
 	}
-	return nil
+	var command lidarrCommand
+	err = util.ParseResp(body, &command)
+	return command.ID, err
 }
 
 func (c *Lidarr) getAlbumTracks(albumID string, artistID string) []LidarrTrack {
@@ -411,14 +462,25 @@ func (c *Lidarr) getAlbumTracks(albumID string, artistID string) []LidarrTrack {
 	return nil
 }
 
-func (c *Lidarr) findTrackID(track *models.Track) error {
-	key := c.cacheKey(track)
+func (c *Lidarr) albumTracks(albumID, artistID string) func() []LidarrTrack {
+	var mu sync.Mutex
+	var tracks []LidarrTrack
+	return func() []LidarrTrack {
+		mu.Lock()
+		defer mu.Unlock()
+		if len(tracks) == 0 {
+			tracks = c.getAlbumTracks(albumID, artistID)
+		}
+		return tracks
+	}
+}
 
+func (c *Lidarr) findTrackID(track *models.Track) error {
 	c.CacheMu.RLock()
-	a, ok := c.AlbumCache[key]
+	a := c.cachedAlbum(track)
 	c.CacheMu.RUnlock()
 
-	if !ok {
+	if a == nil {
 		return fmt.Errorf("album not cached")
 	}
 
@@ -444,36 +506,33 @@ func (c *Lidarr) findTrackID(track *models.Track) error {
 	return fmt.Errorf("could not find track '%s' from Album: %s", track.CleanTitle, track.Album)
 }
 
-// Check whether album search is completed
-func (c *Lidarr) searchStatus(AlbumID, count int) error {
-	reqParams := "/api/v1/command"
-		body, err := c.HttpClient.MakeRequest("GET", c.Cfg.URL+reqParams, nil, c.Headers)
-	if err != nil {
-		return err
+// Wait for the specific command so an older search cannot mask its result.
+func (c *Lidarr) searchStatus(commandID int) error {
+	if commandID <= 0 {
+		return fmt.Errorf("invalid Lidarr command ID %d", commandID)
 	}
-
-	var commands LidarrCommands
-	if err := util.ParseResp(body, &commands); err != nil {
-		return err
-	}
-	for _, command := range commands {
-		if command.Name != "AlbumSearch" ||
-        	!slices.Contains(command.Body.AlbumIds, AlbumID) {
-        		continue
-    		}
+	req := fmt.Sprintf("%s/api/v1/command/%d", c.Cfg.URL, commandID)
+	for attempt := 1; attempt <= c.Cfg.Retry; attempt++ {
+		body, err := c.HttpClient.MakeRequest("GET", req, nil, c.Headers)
+		if err != nil {
+			return err
+		}
+		var command lidarrCommand
+		if err := util.ParseResp(body, &command); err != nil {
+			return err
+		}
 		switch command.Status {
 		case "completed":
 			return nil
 		case "failed", "aborted", "cancelled", "orphaned":
-			return fmt.Errorf("index search %s, skipping album", command.Status)
+			return fmt.Errorf("index search %s, skipping command %d", command.Status, commandID)
+		}
+		if attempt < c.Cfg.Retry {
+			slog.Debug("waiting for Lidarr album search", "commandID", commandID, "attempt", attempt, "maxAttempts", c.Cfg.Retry)
+			time.Sleep(15 * time.Second)
 		}
 	}
-	if count >= c.Cfg.Retry {
-		return fmt.Errorf("search wasn't completed after %d retries, skipping album %d", count, AlbumID)
-	}
-	slog.Debug("waiting for Lidarr album search", "albumID", AlbumID, "attempt", count, "maxAttempts", c.Cfg.Retry)
-	time.Sleep(15 * time.Second)
-	return c.searchStatus(AlbumID, count+1)
+	return fmt.Errorf("search wasn't completed after %d retries, skipping command %d", c.Cfg.Retry, commandID)
 }
 
 const invalidAlbumID = "invalid"
@@ -491,20 +550,25 @@ func (c *Lidarr) GetDownloadStatus(tracks []*models.Track) (map[string]FileStatu
 		if track.ID == "" || track.AlbumID == "" || track.AlbumID == invalidAlbumID || track.Present {
 			continue
 		}
-    	albums[track.AlbumID] = append(albums[track.AlbumID], track)
+		albums[track.AlbumID] = append(albums[track.AlbumID], track)
 	}
 	statuses := make(map[string]FileStatus)
 	queues, err := c.getQueue()
-		if err != nil {
-			slog.Warn("[lidarr] failed to check queue", "err", err)
-		}
+	if err != nil {
+		slog.Warn("[lidarr] failed to check queue", "err", err)
+	}
 
-	queueMap := make(map[string]LidarrQueueItem)
-
+	queueMap := make(map[int]LidarrQueueItem)
+	queueByReleaseGroup := make(map[string]LidarrQueueItem)
 	for _, queue := range queues {
-    	for _, record := range queue.Records {
-        	queueMap[strconv.Itoa(record.AlbumID)] = record
-    	}
+		for _, record := range queue.Records {
+			if record.AlbumID != 0 {
+				queueMap[record.AlbumID] = record
+			}
+			if record.Album.ForeignAlbumID != "" {
+				queueByReleaseGroup[strings.ToLower(record.Album.ForeignAlbumID)] = record
+			}
+		}
 	}
 
 	// check for completed downloads and build map of tracks that might be in queue
@@ -515,19 +579,20 @@ func (c *Lidarr) GetDownloadStatus(tracks []*models.Track) (map[string]FileStatu
 			slog.Warn("[lidarr] failed to check download history", "err", err)
 		}
 
-		
-		cache := c.AlbumCache[c.cacheKey(albumTracks[0])]
+		c.CacheMu.RLock()
+		cache := c.cachedAlbum(albumTracks[0])
+		c.CacheMu.RUnlock()
 		for _, r := range history.Records {
 			if r.Data.ImportedPath == "" {
 				continue
 			}
 			historyTrackID := strconv.Itoa(r.TrackID)
 
-			c.CacheMu.Lock()
-			cache.Files[r.TrackID] = AlbumFile{
-				Path: r.Data.ImportedPath,
-				Track: r.Track}
-			c.CacheMu.Unlock()
+			if cache != nil {
+				c.CacheMu.Lock()
+				cache.Files[r.TrackID] = AlbumFile{Path: r.Data.ImportedPath, Track: r.Track}
+				c.CacheMu.Unlock()
+			}
 
 			for _, track := range albumTracks {
 				if _, exists := statuses[track.ID]; exists {
@@ -539,10 +604,10 @@ func (c *Lidarr) GetDownloadStatus(tracks []*models.Track) (map[string]FileStatu
 				mbIDMatch :=
 					(track.MusicBrainzTrackID != "" &&
 						track.MusicBrainzTrackID == r.Track.ForeignRecordingID) ||
-					(track.MusicBrainzReleaseTrackID != "" &&
-						track.MusicBrainzReleaseTrackID == r.Track.ForeignTrackID)
+						(track.MusicBrainzReleaseTrackID != "" &&
+							track.MusicBrainzReleaseTrackID == r.Track.ForeignTrackID)
 
-				if (trackIDMatch || mbIDMatch) {
+				if trackIDMatch || mbIDMatch {
 					statuses[track.ID] = FileStatus{
 						ID:               track.ID,
 						Filename:         r.Data.ImportedPath,
@@ -556,7 +621,11 @@ func (c *Lidarr) GetDownloadStatus(tracks []*models.Track) (map[string]FileStatu
 			}
 		}
 
-		record, ok := queueMap[albumID]
+		id, _ := strconv.Atoi(albumID)
+		record, ok := queueMap[id]
+		if !ok {
+			record, ok = queueByReleaseGroup[strings.ToLower(albumTracks[0].MusicBrainzReleaseGroupID)]
+		}
 		if !ok {
 			continue
 		}
@@ -584,7 +653,7 @@ func (c *Lidarr) getQueue() ([]LidarrQueue, error) {
 	pageSize := 50
 	var queues []LidarrQueue
 	for page := 1; page <= totalPages; page++ {
-		req := fmt.Sprintf("/api/v1/queue?pageSize=%d&page=%d", pageSize, page)
+		req := fmt.Sprintf("/api/v1/queue?pageSize=%d&page=%d&includeAlbum=true", pageSize, page)
 
 		body, err := c.HttpClient.MakeRequest("GET", c.Cfg.URL+req, nil, c.Headers)
 		if err != nil {
@@ -597,8 +666,8 @@ func (c *Lidarr) getQueue() ([]LidarrQueue, error) {
 		}
 		queues = append(queues, queue)
 		if page == 1 {
-        totalPages = (queue.TotalRecords + pageSize - 1) / pageSize
-    	}
+			totalPages = (queue.TotalRecords + pageSize - 1) / pageSize
+		}
 	}
 	return queues, nil
 }
@@ -666,8 +735,13 @@ func (c *Lidarr) getReleaseGroupId(track *models.Track) error {
 		return fmt.Errorf("failed to unmarshal lookup response: %w", err)
 	}
 
+	if track.MusicBrainzReleaseGroupID != "" {
+		albums = slices.DeleteFunc(albums, func(album LidarrAlbum) bool {
+			return !strings.EqualFold(album.ForeignAlbumID, track.MusicBrainzReleaseGroupID)
+		})
+	}
 	releaseMBID, artistMBID := c.filterAlbumSearch(track.Album, track.MainArtist, albums)
-	if releaseMBID == "" || artistMBID == ""  {
+	if releaseMBID == "" || artistMBID == "" {
 		return fmt.Errorf("could not find album for track: %s - %s", track.Title, track.MainArtist)
 	}
 
@@ -751,52 +825,79 @@ func (c *Lidarr) Cleanup(track models.Track, queueID string) error {
 	return nil
 }
 
-func (c *Lidarr) cacheKey(track *models.Track) string {
-    return track.MainArtist + "|" + track.Album
+// cachedAlbum requires CacheMu to be held.
+func (c *Lidarr) cachedAlbum(track *models.Track) *AlbumMetadata {
+	if track.AlbumID != "" {
+		if album := c.AlbumCache["id:"+track.AlbumID]; album != nil {
+			return album
+		}
+	}
+	if track.MusicBrainzReleaseGroupID != "" {
+		album := c.AlbumCache["mbid:"+strings.ToLower(track.MusicBrainzReleaseGroupID)]
+		if album != nil && (track.AlbumID == "" || album.AlbumID == track.AlbumID) {
+			return album
+		}
+	}
+	if track.AlbumID == "" && track.MusicBrainzReleaseGroupID == "" {
+		return c.AlbumCache["name:"+track.MainArtist+"|"+track.Album]
+	}
+	return nil
 }
 
-func (c *Lidarr) cacheAlbum(track *models.Track) {
-	key := c.cacheKey(track)
+func (c *Lidarr) cacheAlbum(track *models.Track) *AlbumMetadata {
 	c.CacheMu.Lock()
 	defer c.CacheMu.Unlock()
-    c.AlbumCache[key] = &AlbumMetadata{
-        ReleaseGroupMBID: track.MusicBrainzReleaseGroupID,
-        ArtistMBID:       track.MusicBrainzArtistID,
-		Name:             track.Album,
-		MainArtist:       track.MainArtist,
-        AlbumID:          track.AlbumID,
-        ArtistID:         track.MainArtistID,
-		ReleaseYear:      track.OriginalYear,
 
-		Tracks: sync.OnceValue(func() []LidarrTrack {
-    		return c.getAlbumTracks(track.AlbumID, track.MainArtistID)
-		}),
-		Files: make(map[int]AlbumFile),
+	albumID, artistID := track.AlbumID, track.MainArtistID
+	album := c.AlbumCache["id:"+albumID]
+	if album == nil {
+		album = &AlbumMetadata{
+			ReleaseGroupMBID: track.MusicBrainzReleaseGroupID,
+			ArtistMBID:       track.MusicBrainzArtistID,
+			Name:             track.Album,
+			MainArtist:       track.MainArtist,
+			AlbumID:          albumID,
+			ArtistID:         artistID,
+			ReleaseYear:      track.OriginalYear,
+			Tracks:           c.albumTracks(albumID, artistID),
+			Files:            make(map[int]AlbumFile),
+		}
+		c.AlbumCache["id:"+albumID] = album
 	}
+	if track.MusicBrainzReleaseGroupID != "" {
+		c.AlbumCache["mbid:"+strings.ToLower(track.MusicBrainzReleaseGroupID)] = album
+	}
+	c.AlbumCache["name:"+track.MainArtist+"|"+track.Album] = album
+	return album
 }
-// Checks if album is cached. Populates track fields if it is
+
 func (c *Lidarr) populateFromCache(track *models.Track) bool {
 	c.CacheMu.RLock()
-    a, ok := c.AlbumCache[c.cacheKey(track)]
+	album := c.cachedAlbum(track)
 	c.CacheMu.RUnlock()
+	if album == nil {
+		return false
+	}
 
-    if !ok {
-        return false
-    }
-
-    track.MusicBrainzReleaseGroupID = a.ReleaseGroupMBID
-    track.MusicBrainzArtistID = a.ArtistMBID
-    track.AlbumID = a.AlbumID
-    track.MainArtistID = a.ArtistID
-    return true
+	if track.MusicBrainzReleaseGroupID == "" {
+		track.MusicBrainzReleaseGroupID = album.ReleaseGroupMBID
+	}
+	if track.MusicBrainzArtistID == "" {
+		track.MusicBrainzArtistID = album.ArtistMBID
+	}
+	track.AlbumID = album.AlbumID
+	track.MainArtistID = album.ArtistID
+	track.OriginalYear = album.ReleaseYear
+	return true
 }
-
 
 func (c *Lidarr) MoveDownload(srcDir, destDir, albumPath string, track *models.Track) error {
 
-	key := c.cacheKey(track)
+	c.moveMu.Lock()
+	defer c.moveMu.Unlock()
+
 	c.CacheMu.RLock()
-	album := c.AlbumCache[key]
+	album := c.cachedAlbum(track)
 	if album == nil {
 		c.CacheMu.RUnlock()
 		return fmt.Errorf("album not cached")
@@ -810,7 +911,7 @@ func (c *Lidarr) MoveDownload(srcDir, destDir, albumPath string, track *models.T
 	albumMeta := *album
 	c.CacheMu.RUnlock()
 	if len(albumFiles) == 0 {
-    	return fmt.Errorf("no downloaded files found for album")
+		return fmt.Errorf("no downloaded files found for album")
 	}
 
 	slog.Info("moving album", "artist", track.MainArtist, "album", track.Album, "id", track.AlbumID)
@@ -827,8 +928,8 @@ func (c *Lidarr) MoveDownload(srcDir, destDir, albumPath string, track *models.T
 		albumTrack := c.addMetadatafromCache(albumMeta, file)
 
 		if err := moveTrack(srcFile, destDir, &albumTrack, c.Cfg.PathTemplate, c.Cfg.KeepPermissions); err != nil {
-        return fmt.Errorf("failed to move track: %w", err)
-    }
+			return fmt.Errorf("failed to move track: %w", err)
+		}
 	}
 	c.CacheMu.Lock()
 	album.Moved = true
@@ -836,7 +937,6 @@ func (c *Lidarr) MoveDownload(srcDir, destDir, albumPath string, track *models.T
 
 	return nil
 }
-
 
 // Add metadata to album tracks from cache to use in path templating
 func (c *Lidarr) addMetadatafromCache(album AlbumMetadata, file AlbumFile) models.Track {

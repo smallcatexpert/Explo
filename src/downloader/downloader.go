@@ -74,6 +74,10 @@ func (c *DownloadClient) StartDownload(tracks *[]*models.Track) {
 	}
 
 	for _, d := range c.Downloaders {
+		getTrack := d.GetTrack
+		if lidarr, ok := d.(*Lidarr); ok {
+			getTrack = lidarr.playlistTrackGetter()
+		}
 		var g errgroup.Group
 		g.SetLimit(3)
 
@@ -102,7 +106,7 @@ func (c *DownloadClient) StartDownload(tracks *[]*models.Track) {
 					return err
 				}
 
-				if err := d.GetTrack(track); err != nil {
+				if err := getTrack(track); err != nil {
 					slog.Warn(err.Error())
 					return nil
 				}
