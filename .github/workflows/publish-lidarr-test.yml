@@ -1,0 +1,37 @@
+name: Publish Lidarr test image
+
+'on':
+  push:
+    branches: [test/lidarr-dedup]
+    paths: [.github/workflows/publish-lidarr-test.yml]
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  publish:
+    if: github.repository == 'smallcatexpert/Explo'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      IMAGE: ghcr.io/smallcatexpert/explo-lidarr-test:f3f801d
+    steps:
+      - name: Check out tested code
+        uses: actions/checkout@v4
+        with:
+          ref: f3f801dd8b36c44c5a74037b1d0c4be99758a212
+          persist-credentials: false
+      - name: Build and check the Unraid image
+        run: |
+          docker build --platform linux/amd64 --build-arg VERSION=f3f801d \
+            --label org.opencontainers.image.source=https://github.com/smallcatexpert/Explo \
+            --label org.opencontainers.image.revision=f3f801dd8b36c44c5a74037b1d0c4be99758a212 \
+            --tag "$IMAGE" .
+          test "$(docker run --rm --network none --entrypoint /opt/explo/explo "$IMAGE" --version)" = f3f801d
+      - name: Publish the test tag
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          docker push "$IMAGE"
